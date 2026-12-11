@@ -44,6 +44,8 @@ export class PdfUploadsReportComponent implements OnInit {
   hasSearched = false;
   validationMessage = '';
 
+  isExportingPdf = false;
+
   constructor(
     private fb: FormBuilder,
     private searchService: SearchService,
@@ -125,6 +127,10 @@ export class PdfUploadsReportComponent implements OnInit {
       ? new Date(`${singleDate}T23:59:59.999Z`).getTime()
       : new Date(`${toDate}T23:59:59.999Z`).getTime();
 
+    const fromTimeStr = new Date(fromTime).toISOString();
+    const toTimeStr = new Date(toTime).toISOString();
+    const solrQuery = `dc.date.accessioned_dt:[${fromTimeStr} TO ${toTimeStr}] OR lastModified_dt:[${fromTimeStr} TO ${toTimeStr}]`;
+
     const rows: ReportItem[] = [];
     let currentPage = 1;
     let totalPages = 1;
@@ -133,12 +139,12 @@ export class PdfUploadsReportComponent implements OnInit {
       while (currentPage <= totalPages) {
         // Fetch items page by page to avoid the 1000 items hard limit bug
         const options = new PaginatedSearchOptions({
-          query: '*:*',
+          query: solrQuery,
           dsoTypes: [DSpaceObjectType.ITEM],
           pagination: {
             id: 'report-search',
             currentPage: currentPage,
-            pageSize: 1000
+            pageSize: 100
           } as any
         });
 
@@ -191,7 +197,6 @@ export class PdfUploadsReportComponent implements OnInit {
                     sizeBytes: bit.sizeBytes,
                     sizeReadable: this.formatBytes(bit.sizeBytes)
                   });
-                  this.totalPdfs++;
                   this.totalSizeBytes += bit.sizeBytes;
                 }
               }
@@ -217,6 +222,8 @@ export class PdfUploadsReportComponent implements OnInit {
       console.error('Error generating report:', error);
     }
 
+    rows.sort((a, b) => new Date(b.uploadDate).getTime() - new Date(a.uploadDate).getTime());
+    this.totalPdfs = rows.length;
     this.totalSizeReadable = this.formatBytes(this.totalSizeBytes);
     this.reportData$.next(rows);
     this.loading$.next(false);
@@ -253,81 +260,74 @@ export class PdfUploadsReportComponent implements OnInit {
   }
 
   async exportPdf() {
-    const printContent = document.getElementById('report-table-container');
-    if (!printContent) return;
+    const rows = this.reportData$.getValue();
+    if (!rows.length) return;
     
-    // Create a temporary wrapper to hold the styled content for PDF generation
-    const wrapper = document.createElement('div');
-    wrapper.style.padding = '20px';
-    wrapper.style.backgroundColor = '#ffffff';
-    wrapper.innerHTML = `
-      <h2 style="text-align: center; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #444; margin-bottom: 20px;">PDF Uploads Report</h2>
-      <div style="text-align: center; margin-bottom: 30px; font-style: italic; color: #666; font-family: sans-serif;">Generated on: ${new Date().toLocaleString()}</div>
-      ${printContent.outerHTML}
-      <div style="display: flex; justify-content: space-around; margin-top: 30px; padding: 20px; border: 1px solid #ddd; background-color: #f8f9fa; font-family: sans-serif; border-radius: 5px;">
-        <div style="text-align: center;">
-          <div style="font-size: 14px; color: #666; text-transform: uppercase;">Total PDFs Uploaded</div>
-          <div style="font-size: 24px; font-weight: bold; color: #0056b3;">${this.totalPdfs}</div>
-        </div>
-        <div style="text-align: center;">
-          <div style="font-size: 14px; color: #666; text-transform: uppercase;">Total Storage Used</div>
-          <div style="font-size: 24px; font-weight: bold; color: #0056b3;">${this.totalSizeReadable}</div>
-        </div>
-      </div>
-    `;
+    this.isExportingPdf = true;
 
-    // Apply inline styles to the cloned table so html2canvas renders it perfectly
-    const tables = wrapper.getElementsByTagName('table');
-    for (let i = 0; i < tables.length; i++) {
-      tables[i].style.width = '100%';
-      tables[i].style.borderCollapse = 'collapse';
-      tables[i].style.fontFamily = 'sans-serif';
-      tables[i].style.fontSize = '12px';
-    }
-    
-    const ths = wrapper.getElementsByTagName('th');
-    for (let i = 0; i < ths.length; i++) {
-      ths[i].style.border = '1px solid #dee2e6';
-      ths[i].style.padding = '10px';
-      ths[i].style.backgroundColor = '#f8f9fa';
-      ths[i].style.color = '#212529';
-      ths[i].style.textAlign = 'left';
-    }
-    
-    const tds = wrapper.getElementsByTagName('td');
-    for (let i = 0; i < tds.length; i++) {
-      tds[i].style.border = '1px solid #dee2e6';
-      tds[i].style.padding = '10px';
-      
-      // Fix badge styling for PDF
-      const badges = tds[i].getElementsByClassName('badge');
-      for (let j = 0; j < badges.length; j++) {
-         const badge = badges[j] as HTMLElement;
-         badge.style.backgroundColor = '#17a2b8';
-         badge.style.color = '#ffffff';
-         badge.style.padding = '4px 8px';
-         badge.style.borderRadius = '4px';
+    // Wait a tick for Angular to update the UI (disable button, show spinner)
+    setTimeout(async () => {
+      try {
+        // @ts-ignore
+        const jsPDFModule: any = await import('jspdf');
+        const jsPDF = jsPDFModule.default ? jsPDFModule.default : (jsPDFModule.jsPDF || jsPDFModule);
+        
+        // @ts-ignore
+        const autoTableModule: any = await import('jspdf-autotable');
+        const autoTable = autoTableModule.default ? autoTableModule.default : autoTableModule;
+
+        const doc = new jsPDF('p', 'pt', 'a4');
+
+        // Title
+        doc.setFontSize(18);
+        doc.setTextColor(68, 68, 68);
+        doc.text('PDF Uploads Report', 40, 40);
+
+        // Metadata
+        doc.setFontSize(10);
+        doc.setTextColor(102, 102, 102);
+        doc.text(`Generated on: ${new Date().toLocaleString()}`, 40, 60);
+        doc.text(`Total PDFs Uploaded: ${this.totalPdfs}`, 40, 75);
+        doc.text(`Total Storage Used: ${this.totalSizeReadable}`, 40, 90);
+
+        const tableData: any[] = [];
+        
+        rows.forEach(item => {
+          item.pdfs.forEach((pdf, index) => {
+            if (index === 0) {
+              tableData.push([
+                { content: new Date(item.uploadDate).toLocaleString(), rowSpan: item.pdfs.length, styles: { valign: 'middle' } },
+                { content: item.fileName, rowSpan: item.pdfs.length, styles: { valign: 'middle' } },
+                { content: item.fileNumber, rowSpan: item.pdfs.length, styles: { valign: 'middle' } },
+                pdf.pdfName,
+                pdf.sizeReadable
+              ]);
+            } else {
+              tableData.push([
+                pdf.pdfName,
+                pdf.sizeReadable
+              ]);
+            }
+          });
+        });
+
+        autoTable(doc, {
+          startY: 110,
+          head: [['Upload Date', 'File Name', 'File Number', 'PDF File Name', 'File Size']],
+          body: tableData,
+          theme: 'grid',
+          headStyles: { fillColor: [248, 249, 250], textColor: [33, 37, 41], lineColor: [222, 226, 230], lineWidth: 1 },
+          bodyStyles: { lineColor: [222, 226, 230], lineWidth: 1 },
+          styles: { fontSize: 9, cellPadding: 5 }
+        });
+
+        doc.save(`pdf_upload_report_${new Date().toISOString().split('T')[0]}.pdf`);
+      } catch (e) {
+        console.error('Failed to load jspdf or jspdf-autotable', e);
+        alert('Error generating PDF');
+      } finally {
+        this.isExportingPdf = false;
       }
-    }
-
-    try {
-      // @ts-ignore - Ignore TS error for missing types
-      const html2pdfModule: any = await import('html2pdf.js');
-      const html2pdf: any = html2pdfModule.default ? html2pdfModule.default : html2pdfModule;
-      
-      const opt = {
-        margin:       10,
-        filename:     `pdf_upload_report_${new Date().toISOString().split('T')[0]}.pdf`,
-        image:        { type: 'jpeg', quality: 0.98 },
-        html2canvas:  { scale: 2, useCORS: true, logging: false },
-        jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' }
-      };
-      
-      html2pdf().set(opt).from(wrapper).save();
-    } catch (e) {
-      console.error('Failed to load html2pdf.js', e);
-      // Fallback to print if library fails to load
-      window.print();
-    }
+    }, 50);
   }
 }
